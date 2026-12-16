@@ -11,6 +11,14 @@ def decode(data: bytes):
     return value
 
 
+def decode_prefix(data: bytes, start: int = 0):
+    """Decode one value at start and return (value, end). For messages that carry raw bytes after a dict."""
+    try:
+        return _decode(data, start)
+    except (IndexError, RecursionError) as e:
+        raise ValueError("bad bencode") from e
+
+
 def raw_value(data: bytes, key: bytes) -> bytes:
     """Exact bytes of one value in a top-level dict. The info hash must use these, not a re-encode."""
     if data[:1] != b"d":

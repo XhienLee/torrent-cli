@@ -27,14 +27,25 @@ def load(path) -> Torrent:
 
 def parse(data: bytes) -> Torrent:
     try:
-        return _parse(data)
+        meta = bencode.decode(data)
+        trackers = [u.decode() for tier in meta.get(b"announce-list", []) for u in tier]
+        if b"announce" in meta and meta[b"announce"].decode() not in trackers:
+            trackers.insert(0, meta[b"announce"].decode())
+        return from_info(bencode.raw_value(data, b"info"), trackers)
     except (KeyError, TypeError, AttributeError) as e:
         raise ValueError(f"not a valid torrent: missing or wrong field {e}") from e
 
 
-def _parse(data: bytes) -> Torrent:
-    meta = bencode.decode(data)
-    info = meta[b"info"]
+def from_info(info_raw: bytes, trackers: list[str]) -> Torrent:
+    """Build a Torrent from the raw info dict (from a .torrent file or fetched for a magnet link)."""
+    try:
+        return _from_info(info_raw, trackers)
+    except (KeyError, TypeError, AttributeError) as e:
+        raise ValueError(f"not a valid torrent: missing or wrong field {e}") from e
+
+
+def _from_info(info_raw: bytes, trackers: list[str]) -> Torrent:
+    info = bencode.decode(info_raw)
     name = _safe_part(info[b"name"])
     piece_length = info[b"piece length"]
     hashes = info[b"pieces"]
@@ -55,14 +66,10 @@ def _parse(data: bytes) -> Torrent:
     if len(pieces) != math.ceil(total / piece_length):
         raise ValueError("piece count does not match total size")
 
-    trackers = [u.decode() for tier in meta.get(b"announce-list", []) for u in tier]
-    if b"announce" in meta and meta[b"announce"].decode() not in trackers:
-        trackers.insert(0, meta[b"announce"].decode())
-
     return Torrent(
         name=name,
         trackers=trackers,
-        info_hash=hashlib.sha1(bencode.raw_value(data, b"info")).digest(),
+        info_hash=hashlib.sha1(info_raw).digest(),
         piece_length=piece_length,
         pieces=pieces,
         files=files,

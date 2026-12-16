@@ -84,8 +84,14 @@ class FakeUdpTracker:
         self.sock.close()
 
 
-async def fake_peer(info_hash: bytes, data: bytes, piece_length: int, corrupt: bool = False, never_unchoke: bool = False):
-    """Start a peer that seeds data. Returns the asyncio server; its port is server.sockets[0].getsockname()[1]."""
+async def fake_peer(info_hash: bytes, data: bytes, piece_length: int, corrupt: bool = False,
+                    never_unchoke: bool = False, silent: bool = False, info_raw: bytes | None = None,
+                    requests: list | None = None):
+    """Start a peer that seeds data. Returns the asyncio server; its port is server.sockets[0].getsockname()[1].
+
+    corrupt sends zeros, silent never answers requests, info_raw serves metadata for magnet links,
+    requests (a list) records every piece index asked for.
+    """
     n = (len(data) + piece_length - 1) // piece_length
 
     async def handle(reader, writer):
@@ -93,25 +99,134 @@ async def fake_peer(info_hash: bytes, data: bytes, piece_length: int, corrupt: b
             hs = await reader.readexactly(68)
             if hs[28:48] != info_hash:
                 return
-            writer.write(peer.handshake_bytes(info_hash, b"-FAKE00-" + bytes(12)))
+            reserved = peer.EXTENSIONS if info_raw else bytes(8)
+            writer.write(peer.handshake_bytes(info_hash, b"-FAKE00-" + bytes(12), reserved))
             bits = bytearray((n + 7) // 8)
             for i in range(n):
                 bits[i >> 3] |= 0x80 >> (i & 7)
             writer.write(peer.message(peer.BITFIELD, bytes(bits)))
             if not never_unchoke:
                 writer.write(peer.message(peer.UNCHOKE))
+            their_ut = None
             while True:
                 msg = await peer.read_message(reader)
-                if msg and msg[0] == peer.REQUEST:
+                if msg and msg[0] == peer.REQUEST and not silent:
                     index, begin, length = struct.unpack(">III", msg[1])
+                    if requests is not None:
+                        requests.append(index)
                     block = data[index * piece_length + begin:][:length]
                     if corrupt:
                         block = bytes(len(block))
                     writer.write(peer.message(peer.PIECE, struct.pack(">II", index, begin) + block))
-                    await writer.drain()
+                elif msg and msg[0] == peer.EXTENDED and info_raw and msg[1][0] == 0:
+                    their_ut = bencode.decode(msg[1][1:])[b"m"][b"ut_metadata"]
+                    hello = {"m": {"ut_metadata": 3}, "metadata_size": len(info_raw)}
+                    writer.write(peer.message(peer.EXTENDED, b"\0" + bencode.encode(hello)))
+                elif msg and msg[0] == peer.EXTENDED and info_raw and msg[1][0] == 3:
+                    i = bencode.decode(msg[1][1:])[b"piece"]
+                    header = bencode.encode({"msg_type": 1, "piece": i, "total_size": len(info_raw)})
+                    chunk = info_raw[i * 16384:(i + 1) * 16384]
+                    writer.write(peer.message(peer.EXTENDED, bytes([their_ut]) + header + chunk))
+                await writer.drain()
         except (asyncio.IncompleteReadError, ConnectionError):
             pass
         finally:
             writer.close()
 
     return await asyncio.start_server(handle, "127.0.0.1", 0)
+
+
+class FakeDhtNode:
+    """A DHT node on a free local UDP port that answers get_peers with either nodes or peer values."""
+
+    def __init__(self, nodes: list[tuple[bytes, tuple[str, int]]] = (), values: list[tuple[str, int]] = ()):
+        self.reply_nodes = b"".join(nid + socket.inet_aton(ip) + struct.pack(">H", port) for nid, (ip, port) in nodes)
+        self.values = [socket.inet_aton(ip) + struct.pack(">H", port) for ip, port in values]
+        self.queries = []
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.addr = self.sock.getsockname()
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        while True:
+            try:
+                packet, addr = self.sock.recvfrom(2048)
+            except OSError:
+                return
+            q = bencode.decode(packet)
+            self.queries.append(q)
+            r = {"id": b"n" * 20, "token": b"tk"}
+            if self.values:
+                r["values"] = self.values
+            else:
+                r["nodes"] = self.reply_nodes
+            self.sock.sendto(bencode.encode({"t": q[b"t"], "y": "r", "r": r}), addr)
+
+    def close(self):
+        self.sock.close()
+
+
+class FakeSocks5:
+    """A SOCKS5 proxy on a free local port. Records every host:port it connects to; optional user/password."""
+
+    def __init__(self, user: str = "", password: str = ""):
+        self.user, self.password = user.encode(), password.encode()
+        self.targets = []
+        self.server = socket.create_server(("127.0.0.1", 0))
+        self.url = f"socks5://127.0.0.1:{self.server.getsockname()[1]}"
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while True:
+            try:
+                client, _ = self.server.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._handle, args=(client,), daemon=True).start()
+
+    def _handle(self, client):
+        def recv(n):
+            data = b""
+            while len(data) < n:
+                chunk = client.recv(n - len(data))
+                if not chunk:
+                    raise OSError("closed")
+                data += chunk
+            return data
+
+        try:
+            methods = recv(recv(2)[1])
+            if self.user:
+                client.sendall(b"\x05\x02" if 2 in methods else b"\x05\xff")
+                user = recv(recv(2)[1])
+                password = recv(recv(1)[0])
+                ok = (user, password) == (self.user, self.password)
+                client.sendall(b"\x01" + (b"\x00" if ok else b"\x01"))
+                if not ok:
+                    return
+            else:
+                client.sendall(b"\x05\x00")
+            _, _, _, kind = recv(4)
+            host = recv(recv(1)[0]).decode() if kind == 3 else socket.inet_ntoa(recv(4))
+            (port,) = struct.unpack(">H", recv(2))
+            self.targets.append((host, port))
+            upstream = socket.create_connection((host, port), 5)
+            client.sendall(b"\x05\x00\x00\x01" + bytes(4) + bytes(2))
+        except OSError:
+            client.close()
+            return
+
+        def pump(a, b):
+            try:
+                while data := a.recv(65536):
+                    b.sendall(data)
+                b.shutdown(socket.SHUT_WR)  # pass the end of the stream on
+            except OSError:
+                pass
+
+        threading.Thread(target=pump, args=(client, upstream), daemon=True).start()
+        threading.Thread(target=pump, args=(upstream, client), daemon=True).start()
+
+    def close(self):
+        self.server.close()

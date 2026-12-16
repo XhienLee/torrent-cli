@@ -13,6 +13,7 @@ INFO_HASH, PEER_ID = b"h" * 20, b"-BC0001-" + b"p" * 12
 @pytest.fixture(autouse=True)
 def fast_udp(monkeypatch):
     monkeypatch.setattr(tracker, "UDP_TIMEOUT", 0.3)
+    monkeypatch.setattr(tracker, "GRACE", 0.1)
 
 
 def test_parse_compact_peers():
@@ -57,7 +58,7 @@ def test_find_peers_does_not_wait_for_dead_tracker():
         start = time.monotonic()
         peers = tracker.find_peers([f"udp://127.0.0.1:{dead.getsockname()[1]}", good.url], INFO_HASH, PEER_ID, 1)
         assert peers == [("10.0.0.3", 6881)]
-        assert time.monotonic() - start < 0.3
+        assert time.monotonic() - start < 0.5  # the dead tracker alone would take 0.9 s
     finally:
         good.close()
         dead.close()
@@ -83,3 +84,27 @@ def test_cli_tracker_option_adds_udp_tracker(tmp_path, capsys):
     finally:
         fake.close()
     assert capsys.readouterr().out.strip() == "10.0.0.4:6881"
+
+
+def test_trackers_file_and_defaults_are_added(tmp_path, monkeypatch, capsys):
+    fake = FakeUdpTracker([("10.0.0.5", 6881)])
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(tracker, "DEFAULT_TRACKERS", ["udp://127.0.0.1:9/announce"])
+    (tmp_path / "trackers.txt").write_text(f"# my trackers\n\n{fake.url}\n")
+    raw, _ = make_torrent({"only": b"z" * 5}, piece_length=4)
+    (tmp_path / "t.torrent").write_bytes(raw)
+    try:
+        cli.main(["peers", "t.torrent"])
+    finally:
+        fake.close()
+    assert capsys.readouterr().out.strip() == "10.0.0.5:6881"
+
+
+def test_find_peers_merges_trackers_and_dht(monkeypatch):
+    monkeypatch.setattr(tracker.dht, "get_peers", lambda info_hash: [("10.0.0.9", 1), ("10.0.0.3", 6881)])
+    good = FakeTracker([("10.0.0.3", 6881)])
+    try:
+        peers = tracker.find_peers([good.url], INFO_HASH, PEER_ID, 1, use_dht=True)
+    finally:
+        good.close()
+    assert sorted(peers) == [("10.0.0.3", 6881), ("10.0.0.9", 1)]

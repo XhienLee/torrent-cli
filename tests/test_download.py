@@ -2,6 +2,7 @@ import asyncio
 import io
 import os
 import struct
+import time
 import urllib.parse
 
 import pytest
@@ -71,10 +72,51 @@ def test_progress_line(tmp_path):
     raw, _ = make_torrent({"only.bin": b"x" * 1000}, 512)
     async def go():
         dl = download.Download(metainfo.parse(raw), tmp_path)
-        dl.done, dl.downloaded = 1, 512
+        dl.have, dl.downloaded = {0}, 512
         out = io.StringIO()
         task = asyncio.create_task(download.progress(dl, out))
         await asyncio.sleep(1.1)
         task.cancel()
         return out.getvalue()
     assert "50.0%" in asyncio.run(go())
+
+
+def test_endgame_does_not_wait_for_a_silent_peer(tmp_path, monkeypatch):
+    monkeypatch.setattr(download, "TIMEOUT", 30)  # without endgame the silent peer would hold its piece 30 s
+    files = {"only.bin": os.urandom(100_000)}
+    start = time.monotonic()
+    run_download(tmp_path, files, 16384, [{"silent": True}, {}])
+    assert time.monotonic() - start < 5
+    assert (tmp_path / "demo").read_bytes() == files["only.bin"]
+
+
+def test_resume_only_fetches_missing_pieces(tmp_path):
+    content = os.urandom(16384 * 6)
+    damaged = bytearray(content)
+    damaged[16384 * 2:16384 * 4] = bytes(16384 * 2)  # pieces 2 and 3 are wrong on disk
+    (tmp_path / "demo").write_bytes(damaged)
+    asked = []
+    run_download(tmp_path, {"only.bin": content}, 16384, [{"requests": asked}])
+    assert sorted(set(asked)) == [2, 3]
+    assert (tmp_path / "demo").read_bytes() == content
+
+
+def test_rarest_piece_first(tmp_path, monkeypatch):
+    raw, _ = make_torrent({"only.bin": bytes(8 * 100)}, 100)
+    dl = download.Download(metainfo.parse(raw), tmp_path)
+    dl.have = {0, 1, 2, 3}  # past the random start
+    dl.missing -= dl.have
+    dl.avail = [9, 9, 9, 9, 5, 2, 7, 3]
+    assert dl.take(b"\xff") == 5
+    assert dl.take(b"\xfe") == 4  # this peer lacks piece 7 (avail 3), so 4 (avail 5) beats 6 (avail 7)
+
+
+def test_endgame_shares_a_piece_already_being_fetched(tmp_path):
+    raw, _ = make_torrent({"only.bin": bytes(200)}, 100)
+    dl = download.Download(metainfo.parse(raw), tmp_path)
+    first, second = dl.take(b"\xc0"), dl.take(b"\xc0")
+    assert {first, second} == {0, 1}
+    assert dl.take(b"\xc0") in (0, 1)  # nothing left untaken, so a third peer doubles up
+    dl.complete(first, bytes(100))
+    dl.release(first)
+    assert first not in dl.missing

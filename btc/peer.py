@@ -4,21 +4,24 @@ import struct
 
 PSTR = b"\x13BitTorrent protocol"
 CHOKE, UNCHOKE, INTERESTED, NOT_INTERESTED, HAVE, BITFIELD, REQUEST, PIECE, CANCEL = range(9)
+EXTENDED = 20  # BEP 10
+EXTENSIONS = bytes([0, 0, 0, 0, 0, 0x10, 0, 0])  # reserved bytes saying we speak BEP 10
 MAX_MESSAGE = 1 << 21  # a piece message is ~16 KiB; anything near this size is a broken or hostile peer
 
 
-def handshake_bytes(info_hash: bytes, peer_id: bytes) -> bytes:
-    return PSTR + bytes(8) + info_hash + peer_id
+def handshake_bytes(info_hash: bytes, peer_id: bytes, reserved: bytes = bytes(8)) -> bytes:
+    return PSTR + reserved + info_hash + peer_id
 
 
-async def handshake(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, info_hash: bytes, peer_id: bytes) -> bytes:
-    """Send ours, check theirs, return their peer id."""
-    writer.write(handshake_bytes(info_hash, peer_id))
+async def handshake(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, info_hash: bytes, peer_id: bytes,
+                    reserved: bytes = bytes(8)) -> bytes:
+    """Send ours, check theirs, return their reserved bytes (which say what extensions they speak)."""
+    writer.write(handshake_bytes(info_hash, peer_id, reserved))
     await writer.drain()
     reply = await reader.readexactly(68)
     if reply[:20] != PSTR or reply[28:48] != info_hash:
         raise ValueError("bad handshake")
-    return reply[48:]
+    return reply[20:28]
 
 
 def message(msg_id: int, payload: bytes = b"") -> bytes:
