@@ -1,0 +1,14 @@
+# Torrent files
+*.torrent
+
+# Downloaded files
+downloads/
+out/
+*.iso
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+*.egg-info/

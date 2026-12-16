@@ -12,7 +12,7 @@ def test_multi_file():
     assert t.name == "demo"
     assert t.total_length == 35
     assert len(t.pieces) == 3 and t.piece_size(2) == 3
-    assert [(str(p), n) for p, n in t.files] == [("demo/a.txt", 10), ("demo/sub/b.bin", 25)]
+    assert [(p.as_posix(), n) for p, n in t.files] == [("demo/a.txt", 10), ("demo/sub/b.bin", 25)]
     assert t.info_hash == hashlib.sha1(bencode.encode(bencode.decode(raw)[b"info"])).digest()
     assert t.trackers == ["http://127.0.0.1:1/announce"]
 
@@ -20,7 +20,7 @@ def test_multi_file():
 def test_single_file():
     raw, _ = make_torrent({"only": b"z" * 5}, piece_length=4, name="file.iso")
     t = metainfo.parse(raw)
-    assert [(str(p), n) for p, n in t.files] == [("file.iso", 5)]
+    assert [(p.as_posix(), n) for p, n in t.files] == [("file.iso", 5)]
 
 
 @pytest.mark.parametrize("path", ["../evil", "sub/../../evil", "/etc/passwd"])

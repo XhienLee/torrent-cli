@@ -6,7 +6,7 @@ import urllib.parse
 
 import pytest
 
-from btc import download, metainfo, peer, tracker
+from btc import download, metainfo, peer
 from helpers import FakeTracker, fake_peer, make_torrent
 
 
@@ -17,10 +17,6 @@ def test_storage_writes_piece_across_two_files(tmp_path):
     store.write(8, data[8:])   # short last piece
     assert (tmp_path / "demo/a").read_bytes() == b"1" * 5
     assert (tmp_path / "demo/b").read_bytes() == b"2" * 7
-
-
-def test_parse_compact_peers():
-    assert tracker.parse_peers(bytes([10, 0, 0, 1]) + struct.pack(">H", 6881)) == [("10.0.0.1", 6881)]
 
 
 def test_read_message_handles_split_and_joined_reads():

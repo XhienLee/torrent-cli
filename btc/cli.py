@@ -8,16 +8,20 @@ from btc import download, metainfo, tracker
 
 def main(argv=None):
     p = argparse.ArgumentParser(prog="btc", description="A small command-line BitTorrent client")
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("torrent")
+    common.add_argument("-t", "--tracker", action="append", default=[],
+                        help="extra tracker URL (http:// or udp://), can be given more than once")
     sub = p.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("info", help="show what is inside a .torrent").add_argument("torrent")
-    sub.add_parser("peers", help="ask the trackers for peers").add_argument("torrent")
-    d = sub.add_parser("download", help="download the torrent's files")
-    d.add_argument("torrent")
+    sub.add_parser("info", parents=[common], help="show what is inside a .torrent")
+    sub.add_parser("peers", parents=[common], help="ask the trackers for peers")
+    d = sub.add_parser("download", parents=[common], help="download the torrent's files")
     d.add_argument("-o", "--out", default=".", help="folder to save into (default: here)")
     args = p.parse_args(argv)
 
     try:
         t = metainfo.load(args.torrent)
+        t.trackers += [u for u in args.tracker if u not in t.trackers]
         if args.cmd == "info":
             print(f"Name:       {t.name}")
             print(f"Info hash:  {t.info_hash.hex()}")

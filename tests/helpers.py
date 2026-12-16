@@ -1,6 +1,7 @@
 """Test helpers: build a torrent in memory, a fake tracker, and a fake seeding peer."""
 import asyncio
 import hashlib
+import socket
 import struct
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -46,6 +47,41 @@ class FakeTracker:
 
     def close(self):
         self.server.shutdown()
+
+
+class FakeUdpTracker:
+    """A BEP 15 tracker on a free local UDP port. drop_first ignores the first packet to test retries."""
+
+    def __init__(self, peers: list[tuple[str, int]], drop_first: bool = False, error: bytes = b""):
+        self.compact = b"".join(bytes(map(int, ip.split("."))) + struct.pack(">H", port) for ip, port in peers)
+        self.drop_first, self.error = drop_first, error
+        self.announces = []
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.url = f"udp://127.0.0.1:{self.sock.getsockname()[1]}/announce"
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        conn_id = 0x1234567890
+        while True:
+            try:
+                packet, addr = self.sock.recvfrom(2048)
+            except OSError:
+                return
+            if self.drop_first:
+                self.drop_first = False
+                continue
+            cid, action, tid = struct.unpack(">QI4s", packet[:16])
+            if action == 0 and cid == 0x41727101980:
+                self.sock.sendto(struct.pack(">I4sQ", 0, tid, conn_id), addr)
+            elif action == 1 and cid == conn_id and self.error:
+                self.sock.sendto(struct.pack(">I4s", 3, tid) + self.error, addr)
+            elif action == 1 and cid == conn_id:
+                self.announces.append(packet)
+                self.sock.sendto(struct.pack(">I4sIII", 1, tid, 1800, 0, len(self.compact) // 6) + self.compact, addr)
+
+    def close(self):
+        self.sock.close()
 
 
 async def fake_peer(info_hash: bytes, data: bytes, piece_length: int, corrupt: bool = False, never_unchoke: bool = False):
