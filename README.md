@@ -2,34 +2,54 @@
 
 A command-line BitTorrent client in Python 3.12+, using only the standard library.
 
-It reads .torrent files and magnet links, finds peers through HTTP trackers, UDP trackers and the DHT, downloads from up
-to 30 peers at once, checks every piece's SHA-1, resumes, and seeds.
+It reads .torrent files and magnet links, finds peers through HTTP and UDP trackers, the DHT and peer exchange,
+connects over TCP or uTP, encrypted or plain, on IPv4 and IPv6, checks every piece's SHA-1, uploads while it
+downloads, resumes, and seeds. One run can handle several torrents, and a live screen shows them all.
 
 ## Usage
 
 ```
-python -m btc info     debian.torrent                 # name, info hash, size, pieces, files
+python -m btc info     debian.torrent                 # name, info hash, size, pieces, numbered files
 python -m btc peers    debian.torrent                 # peers from trackers and the DHT
-python -m btc download debian.torrent -o downloads/   # download with a progress line
+python -m btc download debian.torrent -o downloads/   # download, sharing pieces as they arrive
 python -m btc download "magnet:?xt=urn:btih:..." -o downloads/
-python -m btc download debian.torrent -o downloads/ --seed --upload-limit 500
-python -m btc seed     debian.torrent -d downloads/ --port 6881
+python -m btc download a.torrent b.torrent -o downloads/ --seed --ratio 2
+python -m btc download debian.torrent --files 0,2-4   # only these files (numbers from `btc info`)
+python -m btc seed     a.torrent b.torrent -d downloads/ --port 6881 --upnp
 python -m btc download debian.torrent --proxy socks5://127.0.0.1:9050
 ```
 
 `pip install -e .` also gives you a `btc` command.
 
+**Options for `download` and `seed`:**
+
+| Option | What it does |
+|--------|--------------|
+| `--seed` | Keep sharing after the download finishes (`download` only). |
+| `--ratio R` | Stop seeding a torrent once you've uploaded R times its size. Earlier runs count. |
+| `--files LIST` | Download or seed only these files, like `0,2-4`. Works with one torrent at a time. |
+| `--port N` | The TCP and UDP port peers reach you on (default 6881). |
+| `--upnp` | Ask your router to forward `--port` to this computer. Without a router that answers, btc carries on. |
+| `--upload-limit KIB` | Upload limit in KiB/s, shared by all torrents (default: no limit). |
+| `--encryption MODE` | `prefer` (default) tries encryption first and falls back to plain; `require` refuses plain peers; `off` never encrypts. |
+| `--no-dht`, `--no-utp` | Don't run a DHT node; use TCP only. |
+
+**The screen.** In a terminal, btc draws one line per torrent with its state, progress, speeds, peers and ratio, and
+redraws it every second. Press `p` to pause or resume everything, and `q` (or Ctrl+C) to stop. When the output isn't
+a terminal, btc prints `Done: name` as each download finishes instead.
+
 **Trackers.** btc asks every tracker the torrent lists, a few well-known public UDP trackers, the DHT, and any tracker
 you add with `-t URL` (repeatable) or in a `trackers.txt` file in the folder you run btc from (one URL per line, `#`
-for comments). It asks them all at once and merges the peers.
+for comments). It asks them all at once and merges the peers. Peers also tell btc about other peers (PEX).
 
-**Resume.** Run the same download again and btc re-checks the pieces already on disk, then fetches only what's
-missing or damaged.
+**Resume.** btc saves its progress in a `.btc` folder inside the output folder. Run the same command again and it
+trusts that saved state if no file changed since; otherwise it re-checks the pieces on disk. Either way it fetches
+only what's missing or damaged. Pausing keeps connections open but stops requests and uploads.
 
 **Proxy mode.** `--proxy socks5://host:port` (or `socks5://user:pass@host:port`) sends peer connections and HTTP
-trackers through a SOCKS5 proxy, such as Tor or an SSH `-D` tunnel. UDP trackers and the DHT can't use a SOCKS5
-proxy, so proxy mode turns them off instead of leaking your IP, and you need at least one HTTP tracker. Seeding is
-refused in proxy mode, because peers have to reach you directly.
+trackers through a SOCKS5 proxy, such as Tor or an SSH `-D` tunnel. UDP trackers, the DHT and uTP can't use a SOCKS5
+proxy, so proxy mode turns them off instead of leaking your IP, and you need at least one HTTP tracker. Proxy mode
+doesn't accept incoming peers, and seeding is refused, because peers have to reach you directly.
 
 ## How it works
 
@@ -37,13 +57,18 @@ refused in proxy mode, because peers have to reach you directly.
 |------|--------------|
 | `bencode.py` | Encodes and decodes bencode. `raw_value` keeps the info dict's exact bytes for the info hash. |
 | `metainfo.py` | Reads a .torrent or a fetched info dict and rejects file names that would escape the output folder. |
-| `tracker.py` | HTTP (BEP 3, 23) and UDP (BEP 15) announce. Asks every source in parallel and merges peers. |
-| `dht.py` | A read-only get_peers lookup on the mainline DHT (BEP 5, 43), walking toward the info hash by XOR distance. |
-| `peer.py` | Handshake and length-prefixed messages, read with `readexactly` so split or joined TCP reads can't confuse it. |
-| `download.py` | Piece picking, requests, SHA-1 checks, storage across file boundaries, resume and re-announce. |
-| `seed.py` | Answers requests, runs choke rounds and applies an upload limit. |
+| `tracker.py` | HTTP (BEP 3, 23, 7) and UDP (BEP 15) announce over IPv4 and IPv6. Asks every source in parallel. |
+| `dht.py` | A full mainline DHT node (BEP 5, 32): a routing table of k-buckets, answers ping, find_node, get_peers and announce_peer, and announces the torrents btc shares. |
+| `peer.py` | Handshake and length-prefixed messages, read with `readexactly` so split or joined reads can't confuse it. |
+| `download.py` | One connection per peer that both downloads and uploads: piece picking, requests, SHA-1 checks, storage across file boundaries, resume data, PEX (BEP 11) and serving metadata (BEP 9). |
+| `session.py` | The client: one listening port for every torrent, incoming peers sent to the right torrent, outgoing connections over TCP or uTP with or without encryption, and each torrent's state. |
+| `seed.py` | Choke rounds (tit-for-tat while downloading) and the upload limit. |
+| `mse.py` | Message stream encryption (MSE/PE): Diffie-Hellman key exchange and RC4. |
+| `utp.py` | uTP (BEP 29) over the same UDP port as the DHT, with LEDBAT congestion control and selective acks. |
+| `upnp.py` | Finds the router with SSDP and forwards the port over SOAP. |
 | `magnet.py` | Parses magnet links and fetches the info dict from peers (BEP 9 over BEP 10). |
 | `proxy.py` | A SOCKS5 client (RFC 1928, 1929) for peer connections and HTTP trackers. |
+| `screen.py` | The live terminal screen and key presses, on Linux, macOS and Windows. |
 | `cli.py` | The `btc` command. |
 
 **Download rules:**
@@ -51,11 +76,16 @@ refused in proxy mode, because peers have to reach you directly.
 - **Requests:** 5 requests of 16 KiB in flight per peer.
 - **Endgame:** when nothing is left to start, idle peers help with pieces already in progress, and the loser sends
   cancel.
-- **Bad peers:** a peer is dropped after 3 pieces that fail their hash, or 30 seconds of silence.
-- **Re-announce:** btc asks the trackers and DHT for more peers every 60 seconds.
+- **Bad peers:** a peer is dropped after 3 pieces that fail their hash, after 30 seconds of silence while we wait on
+  it, or after 150 seconds of silence otherwise.
+- **Re-announce:** btc asks the trackers and DHT for more peers every 60 seconds while downloading, and every 30
+  minutes while seeding.
+- **Connecting:** TCP first, then uTP (uTP first for peers that say they prefer it), each encrypted first and plain if
+  that fails, unless `--encryption` says otherwise.
 
-**Seeding rules:** 4 upload slots. Every 10 seconds the peers we sent the most to keep their slots, and every 30
-seconds one random interested peer gets an optimistic unchoke. A token bucket enforces `--upload-limit`.
+**Upload rules:** 4 upload slots shared fairly. Every 10 seconds, while downloading, the peers that sent us the most
+keep their slots (tit-for-tat); once seeding, the peers we sent the most to keep them. Every 30 seconds one random
+interested peer gets an optimistic unchoke. A token bucket enforces `--upload-limit`.
 
 ## Tests
 
@@ -64,16 +94,22 @@ pip install pytest
 python -m pytest
 ```
 
-62 tests run offline in about 12 seconds. They use a fake HTTP tracker, a fake UDP tracker, fake DHT nodes, fake peers
-(normal, corrupt, silent, never-unchoking, and serving metadata) and a fake SOCKS5 proxy. One test downloads a
-torrent from btc's own seeder. GitHub Actions runs them on Ubuntu and Windows with Python 3.12 and 3.13.
+98 tests run offline in about 35 seconds. They use a fake HTTP tracker, a fake UDP tracker, fake DHT nodes, a fake
+UPnP router, fake peers (normal, corrupt, silent, never-unchoking, and serving metadata), a fake SOCKS5 proxy and
+bare test peers that speak the wire protocol by hand. Several tests run two copies of btc against each other: over
+TCP and uTP, encrypted, with peer exchange, and with several torrents at once. The IPv6 test is skipped on machines
+without IPv6. GitHub Actions runs them on Ubuntu and Windows with Python 3.12 and 3.13.
 
 ## Limits
 
-- IPv4 only, for peers, UDP trackers and the DHT.
-- The DHT is read-only: btc doesn't answer DHT queries or announce itself there.
-- No peer exchange (BEP 11), no uTP (BEP 29), no encryption (BEP 6 / MSE).
-- Seeding starts after the download finishes. btc doesn't upload while it downloads.
+- No web interface. The terminal screen is the only view.
+- RC4 is written in pure Python, so an encrypted connection tops out around 7 MB/s on one core. Use
+  `--encryption off` on a fast line if that's the bottleneck.
+- uTP is a straightforward version of BEP 29 and LEDBAT. It works, and it backs off when the line is busy, but it
+  hasn't been tuned against other clients the way libtorrent's has.
+- Fetching a magnet link's metadata uses plain TCP only. The download after it uses everything above.
+- UPnP is off unless you pass `--upnp`. There's no NAT-PMP or PCP, and no IPv6 pinhole.
+- There's no download speed limit, only an upload limit.
 - A UDP tracker that doesn't answer is tried twice (15 s, then 30 s), not the 8 times BEP 15 allows.
 
 ## Legal

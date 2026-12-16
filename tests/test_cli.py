@@ -3,6 +3,8 @@ import os
 import threading
 import urllib.parse
 
+import pytest
+
 from btc import bencode, cli, metainfo
 from helpers import FakeTracker, fake_peer, make_torrent
 
@@ -13,6 +15,31 @@ def test_info(tmp_path, capsys):
     cli.main(["info", str(tmp_path / "t.torrent")])
     out = capsys.readouterr().out
     assert metainfo.parse(raw).info_hash.hex() in out and "12 bytes" in out
+    assert "     0                5  demo/a" in out.replace("\\", "/") and "     1                7  demo/b" in out
+
+
+def test_files_needs_a_single_torrent(tmp_path, capsys):
+    paths = []
+    for name in ("one", "two"):
+        raw, _ = make_torrent({"a": b"1" * 5}, 8, name=name)
+        (tmp_path / f"{name}.torrent").write_bytes(raw)
+        paths.append(str(tmp_path / f"{name}.torrent"))
+    with pytest.raises(SystemExit, match="--files works with one torrent"):
+        cli.main(["download", *paths, "--files", "0", "--port", "0", "--no-dht", "-o", str(tmp_path)])
+
+
+def test_seed_refuses_missing_files(tmp_path):
+    raw, _ = make_torrent({"a": b"1" * 5, "b": b"2" * 7}, 8)
+    (tmp_path / "t.torrent").write_bytes(raw)
+    with pytest.raises(SystemExit, match="missing in"):
+        cli.main(["seed", str(tmp_path / "t.torrent"), "-d", str(tmp_path), "--port", "0", "--no-dht"])
+
+
+def test_seeding_through_a_proxy_is_refused(tmp_path):
+    raw, _ = make_torrent({"a": b"1" * 5}, 8)
+    (tmp_path / "t.torrent").write_bytes(raw)
+    with pytest.raises(SystemExit, match="can't go through a SOCKS5 proxy"):
+        cli.main(["download", str(tmp_path / "t.torrent"), "--seed", "--proxy", "socks5://127.0.0.1:9"])
 
 
 def test_magnet_link_download_end_to_end(tmp_path, capsys):
@@ -40,7 +67,7 @@ def test_magnet_link_download_end_to_end(tmp_path, capsys):
     fake = FakeTracker([("127.0.0.1", box["port"])])
     link = f"magnet:?xt=urn:btih:{t.info_hash.hex()}&dn=demo&tr={urllib.parse.quote(fake.url)}"
     try:
-        cli.main(["download", link, "-o", str(tmp_path)])
+        cli.main(["download", link, "-o", str(tmp_path), "--port", "0", "--no-dht"])
     finally:
         fake.close()
         box["loop"].call_soon_threadsafe(stop.set)

@@ -22,12 +22,26 @@ def make_torrent(files: dict[str, bytes], piece_length: int, announce: str = "ht
     return bencode.encode({"announce": announce, "info": info}), data
 
 
+def port_of(server) -> int:
+    return server.sockets[0].getsockname()[1]
+
+
+def ipv6_works() -> bool:
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
+            s.bind(("::1", 0))
+        return True
+    except OSError:
+        return False
+
+
 class FakeTracker:
-    """Serves one compact peer list over HTTP on a free local port."""
+    """Serves one compact peer list over HTTP on a free local port. IPv6 peers go in peers6 (BEP 7)."""
 
     def __init__(self, peers: list[tuple[str, int]]):
-        compact = b"".join(bytes(map(int, ip.split("."))) + struct.pack(">H", port) for ip, port in peers)
-        body = bencode.encode({"interval": 1800, "peers": compact})
+        compact = b"".join(peer.pack_addr(a) for a in peers if ":" not in a[0])
+        compact6 = b"".join(peer.pack_addr(a) for a in peers if ":" in a[0])
+        body = bencode.encode({"interval": 1800, "peers": compact, **({"peers6": compact6} if compact6 else {})})
         self.queries = []
         outer = self
 
@@ -86,7 +100,7 @@ class FakeUdpTracker:
 
 async def fake_peer(info_hash: bytes, data: bytes, piece_length: int, corrupt: bool = False,
                     never_unchoke: bool = False, silent: bool = False, info_raw: bytes | None = None,
-                    requests: list | None = None):
+                    requests: list | None = None, host: str = "127.0.0.1"):
     """Start a peer that seeds data. Returns the asyncio server; its port is server.sockets[0].getsockname()[1].
 
     corrupt sends zeros, silent never answers requests, info_raw serves metadata for magnet links,
@@ -133,7 +147,7 @@ async def fake_peer(info_hash: bytes, data: bytes, piece_length: int, corrupt: b
         finally:
             writer.close()
 
-    return await asyncio.start_server(handle, "127.0.0.1", 0)
+    return await asyncio.start_server(handle, host, 0)
 
 
 class FakeDhtNode:

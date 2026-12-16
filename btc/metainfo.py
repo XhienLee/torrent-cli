@@ -16,6 +16,7 @@ class Torrent:
     pieces: list[bytes]            # SHA-1 of each piece
     files: list[tuple[Path, int]]  # relative path and length, in torrent order
     total_length: int
+    info_raw: bytes = b""          # the info dict's exact bytes, served to peers who come from a magnet link
 
     def piece_size(self, index: int) -> int:
         return min(self.piece_length, self.total_length - index * self.piece_length)
@@ -74,6 +75,7 @@ def _from_info(info_raw: bytes, trackers: list[str]) -> Torrent:
         pieces=pieces,
         files=files,
         total_length=total,
+        info_raw=info_raw,
     )
 
 

@@ -1,5 +1,4 @@
-"""Tracker announce: HTTP (BEP 3, compact peers from BEP 23) and UDP (BEP 15)."""
-import ipaddress
+"""Tracker announce: HTTP (BEP 3, compact peers from BEP 23, IPv6 peers from BEP 7) and UDP (BEP 15)."""
 import os
 import queue
 import socket
@@ -9,12 +8,13 @@ import time
 import urllib.parse
 import urllib.request
 
-from btc import bencode, dht, proxy as socks
+from btc import bencode, dht, peer, proxy as socks
 
 UDP_MAGIC = 0x41727101980
 UDP_TIMEOUT = 15  # BEP 15: wait 15 * 2**n seconds for try n
 GRACE = 3         # seconds to keep collecting peers after the first source answers
 ENOUGH = 50       # stop collecting once we know this many peers
+UDP_EVENTS = {"": 0, "completed": 1, "started": 2, "stopped": 3}
 
 # Long-running public trackers, from the ngosang/trackerslist "best" list (checked Dec 2026).
 DEFAULT_TRACKERS = [
@@ -27,11 +27,13 @@ DEFAULT_TRACKERS = [
 
 
 def announce(url: str, info_hash: bytes, peer_id: bytes, left: int, port: int = 6881,
-             proxy: str | None = None) -> list[tuple[str, int]]:
-    query = urllib.parse.urlencode({
-        "info_hash": info_hash, "peer_id": peer_id, "port": port,
-        "uploaded": 0, "downloaded": 0, "left": left, "compact": 1, "event": "started",
-    })
+             proxy: str | None = None, uploaded: int = 0, downloaded: int = 0,
+             event: str = "started") -> list[tuple[str, int]]:
+    fields = {"info_hash": info_hash, "peer_id": peer_id, "port": port,
+              "uploaded": uploaded, "downloaded": downloaded, "left": left, "compact": 1}
+    if event:
+        fields["event"] = event
+    query = urllib.parse.urlencode(fields)
     sep = "&" if "?" in url else "?"
     if proxy:
         reply = bencode.decode(socks.http_get(proxy, url + sep + query))
@@ -40,26 +42,30 @@ def announce(url: str, info_hash: bytes, peer_id: bytes, left: int, port: int = 
             reply = bencode.decode(resp.read(1 << 20))
     if b"failure reason" in reply:
         raise RuntimeError("tracker said: " + reply[b"failure reason"].decode(errors="replace"))
-    return parse_peers(reply.get(b"peers", b""))
+    peers6 = reply.get(b"peers6", b"")
+    return parse_peers(reply.get(b"peers", b"")) + (peer.unpack_addrs(peers6, True) if isinstance(peers6, bytes) else [])
 
 
-def announce_udp(url: str, info_hash: bytes, peer_id: bytes, left: int, port: int = 6881) -> list[tuple[str, int]]:
+def announce_udp(url: str, info_hash: bytes, peer_id: bytes, left: int, port: int = 6881, uploaded: int = 0,
+                 downloaded: int = 0, event: str = "started") -> list[tuple[str, int]]:
     u = urllib.parse.urlsplit(url)
     if not u.hostname or not u.port:
         raise ValueError(f"bad UDP tracker URL {url}")
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:  # shortcut: IPv4 only, add AF_INET6 if needed
-        sock.connect((u.hostname, u.port))
+    family, _, _, _, address = socket.getaddrinfo(u.hostname, u.port, 0, socket.SOCK_DGRAM)[0]
+    with socket.socket(family, socket.SOCK_DGRAM) as sock:
+        sock.connect(address)
         conn_id = _udp_call(sock, UDP_MAGIC, 0, b"")
         if len(conn_id) < 8:
             raise ValueError("short UDP connect reply")
         (conn_id,) = struct.unpack(">Q", conn_id[:8])
         key = int.from_bytes(os.urandom(4))
-        # downloaded, left, uploaded, event=2 (started), ip=0 (use sender), key, num_want=-1 (default), port
-        body = struct.pack(">20s20sQQQIIIiH", info_hash, peer_id, 0, left, 0, 2, 0, key, -1, port)
+        # downloaded, left, uploaded, event, ip=0 (use sender), key, num_want=-1 (default), port
+        body = struct.pack(">20s20sQQQIIIiH", info_hash, peer_id, downloaded, left, uploaded,
+                           UDP_EVENTS.get(event, 0), 0, key, -1, port)
         reply = _udp_call(sock, conn_id, 1, body)
     if len(reply) < 12:
         raise ValueError("short UDP announce reply")
-    return parse_peers(reply[12:])  # skip interval, leechers, seeders
+    return peer.unpack_addrs(reply[12:], family == socket.AF_INET6)  # skip interval, leechers, seeders
 
 
 def _udp_call(sock: socket.socket, conn_id: int, action: int, payload: bytes) -> bytes:
@@ -85,13 +91,13 @@ def _udp_call(sock: socket.socket, conn_id: int, action: int, payload: bytes) ->
 
 def parse_peers(peers) -> list[tuple[str, int]]:
     if isinstance(peers, bytes):  # compact: 4-byte IPv4 + 2-byte port each
-        return [(str(ipaddress.IPv4Address(peers[i:i + 4])), struct.unpack(">H", peers[i + 4:i + 6])[0])
-                for i in range(0, len(peers) - len(peers) % 6, 6)]
+        return peer.unpack_addrs(peers)
     return [(p[b"ip"].decode(), p[b"port"]) for p in peers]
 
 
 def find_peers(trackers: list[str], info_hash: bytes, peer_id: bytes, left: int,
-               port: int = 6881, use_dht: bool = False, proxy: str | None = None) -> list[tuple[str, int]]:
+               port: int = 6881, use_dht: bool = False, proxy: str | None = None, uploaded: int = 0,
+               downloaded: int = 0, event: str = "started") -> list[tuple[str, int]]:
     """Ask every tracker (and the DHT) at once and merge their peers.
 
     Returns GRACE seconds after the first source answers, so dead trackers don't hold us up.
@@ -104,9 +110,9 @@ def find_peers(trackers: list[str], info_hash: bytes, peer_id: bytes, left: int,
             if source == "DHT":
                 found = dht.get_peers(info_hash)
             elif source.startswith("udp://"):
-                found = announce_udp(source, info_hash, peer_id, left, port)
+                found = announce_udp(source, info_hash, peer_id, left, port, uploaded, downloaded, event)
             else:
-                found = announce(source, info_hash, peer_id, left, port, proxy)
+                found = announce(source, info_hash, peer_id, left, port, proxy, uploaded, downloaded, event)
             results.put((source, found))
         except Exception as e:  # any tracker can fail; the others may still answer
             results.put((source, e))

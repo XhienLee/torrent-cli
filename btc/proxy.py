@@ -32,8 +32,11 @@ def connect(proxy: str, host: str, port: int, timeout: float = 15) -> socket.soc
                 raise OSError("proxy rejected the user name or password")
         elif method != 0:
             raise OSError("proxy wants a login method btc doesn't support")
-        name = host.encode()
-        sock.sendall(b"\x05\x01\x00\x03" + bytes([len(name)]) + name + struct.pack(">H", port))
+        if ":" in host:  # an IPv6 address goes as one; names and IPv4 addresses go as names
+            target = b"\x04" + socket.inet_pton(socket.AF_INET6, host)
+        else:
+            target = b"\x03" + bytes([len(host.encode())]) + host.encode()
+        sock.sendall(b"\x05\x01\x00" + target + struct.pack(">H", port))
         reply = _recv(sock, 4)
         if reply[1] != 0:
             raise OSError(f"proxy could not reach {host}:{port} (SOCKS error {reply[1]})")
