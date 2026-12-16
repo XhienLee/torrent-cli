@@ -1,0 +1,11 @@
+[project]
+name = "btc"
+version = "0.1.0"
+description = "A small command-line BitTorrent client"
+requires-python = ">=3.12"
+
+[project.scripts]
+btc = "btc.cli:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
