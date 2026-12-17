@@ -15,7 +15,8 @@ def test_info(tmp_path, capsys):
     cli.main(["info", str(tmp_path / "t.torrent")])
     out = capsys.readouterr().out
     assert metainfo.parse(raw).info_hash.hex() in out and "12 bytes" in out
-    assert "     0                5  demo/a" in out.replace("\\", "/") and "     1                7  demo/b" in out
+    out = out.replace("\\", "/")  # Windows prints demo\a
+    assert "     0                5  demo/a" in out and "     1                7  demo/b" in out
 
 
 def test_files_needs_a_single_torrent(tmp_path, capsys):
