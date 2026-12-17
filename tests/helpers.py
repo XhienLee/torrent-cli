@@ -10,11 +10,11 @@ from btc import bencode, peer
 
 
 def make_torrent(files: dict[str, bytes], piece_length: int, announce: str = "http://127.0.0.1:1/announce",
-                 name: str = "demo") -> tuple[bytes, bytes]:
+                 name: str = "demo", private: bool = False) -> tuple[bytes, bytes]:
     """Return (torrent bytes, all file data joined). One entry in files makes a single-file torrent."""
     data = b"".join(files.values())
     pieces = b"".join(hashlib.sha1(data[i:i + piece_length]).digest() for i in range(0, len(data), piece_length))
-    info = {"name": name, "piece length": piece_length, "pieces": pieces}
+    info = {"name": name, "piece length": piece_length, "pieces": pieces, **({"private": 1} if private else {})}
     if len(files) == 1:
         info["length"] = len(data)
     else:

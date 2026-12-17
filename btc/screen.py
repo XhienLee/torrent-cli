@@ -11,6 +11,15 @@ import time
 from btc.download import size_text
 
 
+def clean(text, newlines: bool = False) -> str:
+    """Text from strangers (torrent and file names, tracker messages) with control codes shown as \\x1b and the like.
+
+    A name could otherwise carry escape codes that retitle the window, clear the screen or fake other output.
+    """
+    return "".join(ch if ch.isprintable() or (newlines and ch == "\n") else ch.encode("unicode_escape").decode()
+                   for ch in str(text))
+
+
 def speed_text(bps: float) -> str:
     return f"{bps / 1024:7.1f} KiB/s" if bps < 1048576 else f"{bps / 1048576:7.2f} MiB/s"
 
@@ -56,13 +65,14 @@ class Screen:
             total_down, total_up = total_down + down, total_up + up
             done = dl.done_bytes / dl.wanted_bytes if dl.wanted_bytes else 1.0
             seeds = sum(p.is_seed for p in dl.conns)
-            name = s.t.name if len(s.t.name) <= name_width else s.t.name[:name_width - 1] + "~"
+            name = clean(s.t.name)
+            name = name if len(name) <= name_width else name[:name_width - 1] + "~"
             eta = eta_text((dl.wanted_bytes - dl.done_bytes) / down) if s.state == "downloading" and down else ""
             ratio = dl.total_uploaded / dl.wanted_bytes if dl.wanted_bytes else 0.0
             lines.append(f"{name:<{name_width}} {s.state:<11} {100 * done:5.1f}%  down {speed_text(down)}  "
                          f"up {speed_text(up)}  {dl.peers:3d} peers ({seeds} seeds)  ratio {ratio:4.2f}  {eta}")
             if s.error:
-                lines.append(f"    {s.error}")
+                lines.append(f"    {clean(s.error)}")
         lines.append(f"total: down {speed_text(total_down)}  up {speed_text(total_up)}  "
                      f"downloaded {size_text(sum(s.dl.downloaded for s in c.torrents.values()))}  "
                      f"uploaded {size_text(sum(s.dl.uploaded for s in c.torrents.values()))}")

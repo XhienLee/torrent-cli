@@ -7,7 +7,7 @@ import pytest
 from btc import cli, tracker
 from helpers import FakeTracker, FakeUdpTracker, make_torrent
 
-INFO_HASH, PEER_ID = b"h" * 20, b"-BC0001-" + b"p" * 12
+INFO_HASH, PEER_ID = b"h" * 20, b"-BJ0001-" + b"p" * 12
 
 
 @pytest.fixture(autouse=True)

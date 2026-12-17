@@ -10,13 +10,24 @@ from btc import dht, download, mse, peer, seed, tracker, upnp, utp
 from btc.download import Download, Peer
 from btc.metainfo import Torrent
 
-ENCRYPTION = ("prefer", "require", "off")
+ENCRYPTION = ("allow", "prefer", "require", "off")
 SEED_REANNOUNCE = 30 * 60  # seeders announce less often
 SAVE_EVERY = 30            # seconds between resume data saves
 EXTRA_INCOMING = 20        # incoming connections allowed beyond MAX_PEERS
 
 
-async def accept_handshake(reader, writer, torrents: dict[bytes, Download], peer_id: bytes, encryption="prefer"):
+def encryption_order(mode: str, flags: int = 0) -> tuple[bool, ...]:
+    """Which handshakes to try on an outgoing connection, in order: True for encrypted, False for plain.
+
+    allow (the default) goes plain first, because encryption runs in pure Python and caps a connection at a few MB/s,
+    but goes encrypted first for a peer that peer exchange says prefers it (flag 0x01). Either way it falls back.
+    """
+    if mode == "allow":
+        return (True, False) if flags & 0x01 else (False, True)
+    return {"prefer": (True, False), "require": (True,), "off": (False,)}[mode]
+
+
+async def accept_handshake(reader, writer, torrents: dict[bytes, Download], peer_id: bytes, encryption="allow"):
     """Read an incoming peer's handshake, plain or encrypted, and answer it.
 
     Returns (reader, writer, download, their reserved bytes, encrypted). KeyError: not a torrent we have.
@@ -46,7 +57,7 @@ class Client:
     """Everything torrents share: our peer id, listening sockets, DHT nodes, upload limit and port mapping."""
 
     def __init__(self, port: int = 6881, upload_limit: int = 0, proxy: str | None = None, dht: bool = True,
-                 utp: bool = True, encryption: str = "prefer", upnp: bool = False, utp_first: bool = False,
+                 utp: bool = True, encryption: str = "allow", upnp: bool = False, utp_first: bool = False,
                  listen: bool = True):
         if encryption not in ENCRYPTION:
             raise ValueError(f"encryption must be one of {', '.join(ENCRYPTION)}")
@@ -181,7 +192,7 @@ class Client:
             return await download.open_peer(addr, self.proxy)
         return await self.utp[socket.AF_INET6 if ":" in addr[0] else socket.AF_INET].connect(addr)
 
-    async def open(self, addr, info_hash: bytes, flags: int = 0):
+    async def open(self, addr, info_hash: bytes, flags: int = 0, dht: bool = True):
         """Connect to a peer and shake hands, trying TCP and uTP, encrypted and plain, as settings allow.
 
         Returns (reader, writer, their reserved bytes, transport, encrypted), or None if nothing worked.
@@ -190,8 +201,8 @@ class Client:
         transports = ["tcp"]
         if family in self.utp:
             transports = ["utp", "tcp"] if self.utp_first or flags & 0x04 else ["tcp", "utp"]
-        tries = {"prefer": (True, False), "require": (True,), "off": (False,)}[self.encryption]
-        reserved = peer.EXTENSIONS_DHT if family in self.nodes else peer.EXTENSIONS
+        tries = encryption_order(self.encryption, flags)
+        reserved = peer.EXTENSIONS_DHT if dht and family in self.nodes else peer.EXTENSIONS
         for transport in transports:
             for encrypt in tries:
                 try:
@@ -216,7 +227,7 @@ class TorrentSession:
         self.dl = Download(torrent, out_dir, client.proxy, files)
         self.dl.limit = client.limit
         self.dl.port = client.port
-        self.dl.dht_port = client.port if client.nodes else 0
+        self.dl.dht_port = client.port if client.nodes and not torrent.private else 0  # BEP 27: no DHT if private
         self.seed, self.ratio, self.rounds = seed, ratio, rounds
         self.tasks: dict[tuple[str, int], asyncio.Task] = {}
         self.state = "seeding" if self.dl.finished.is_set() else "downloading"
@@ -239,7 +250,7 @@ class TorrentSession:
 
     async def _outgoing(self, addr, flags):
         try:
-            opened = await self.client.open(addr, self.t.info_hash, flags)
+            opened = await self.client.open(addr, self.t.info_hash, flags, dht=bool(self.dl.dht_port))
             if opened and self.accepting:
                 reader, writer, reserved, transport, encrypted = opened
                 await Peer(self.dl, reader, writer, addr, True, reserved, transport, encrypted).run()
@@ -298,7 +309,7 @@ class TorrentSession:
         sources = [asyncio.to_thread(tracker.find_peers, self.t.trackers, self.t.info_hash, client.peer_id, left,
                                      client.port or 6881, proxy=client.proxy, uploaded=dl.total_uploaded,
                                      downloaded=dl.downloaded, event=event)]
-        for node in client.nodes.values():
+        for node in client.nodes.values() if not self.t.private else ():
             sources.append(node.get_peers(self.t.info_hash, announce_port=client.port))
         errors, found = [], 0
         for next_done in asyncio.as_completed(sources):

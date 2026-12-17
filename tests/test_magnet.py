@@ -34,7 +34,7 @@ def test_fetch_metadata_skips_peers_without_extensions():
         no_ext = await fake_peer(t.info_hash, data, 1024)  # doesn't speak BEP 10, must be skipped
         addrs = [("127.0.0.1", s.sockets[0].getsockname()[1]) for s in (no_ext, good)]
         try:
-            return await magnet.fetch_metadata(t.info_hash, addrs, b"-BC0001-" + bytes(12))
+            return await magnet.fetch_metadata(t.info_hash, addrs, b"-BJ0001-" + bytes(12))
         finally:
             good.close()
             no_ext.close()

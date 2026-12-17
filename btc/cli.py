@@ -20,28 +20,33 @@ async def load(args, source: str, peer_id: bytes) -> metainfo.Torrent:
     """Read a .torrent file, or fetch the info dict for a magnet link from peers."""
     use_dht = not getattr(args, "no_dht", False)
     if source.startswith("magnet:"):
-        info_hash, name, trackers = magnet.parse(source)
-        trackers = list(dict.fromkeys(trackers + extra_trackers(args)))
-        print(f"Fetching metadata for {name or info_hash.hex()}...", file=sys.stderr)
+        info_hash, name, magnet_trackers = magnet.parse(source)
+        trackers = list(dict.fromkeys(magnet_trackers + extra_trackers(args)))
+        print(f"Fetching metadata for {screen.clean(name or info_hash.hex())}...", file=sys.stderr)
         peers = await asyncio.to_thread(tracker.find_peers, trackers, info_hash, peer_id, 1,
                                         use_dht=use_dht, proxy=args.proxy)
         info = await magnet.fetch_metadata(info_hash, peers, peer_id, proxy=args.proxy)
-        return metainfo.from_info(info, trackers)
-    t = metainfo.load(source)
-    if args.cmd != "info":
-        t.trackers += [u for u in extra_trackers(args) if u not in t.trackers]
+        t = metainfo.from_info(info, magnet_trackers)
+    else:
+        t = metainfo.load(source)
+        if args.cmd == "info":
+            return t
+    # BEP 27: a private torrent only talks to its own trackers (and any you add with -t), never public ones
+    extra = args.tracker if t.private else extra_trackers(args)
+    t.trackers += [u for u in extra if u not in t.trackers]
     return t
 
 
 def print_info(t: metainfo.Torrent):
-    print(f"Name:       {t.name}")
+    clean = screen.clean  # every name here comes from whoever made the torrent
+    print(f"Name:       {clean(t.name)}")
     print(f"Info hash:  {t.info_hash.hex()}")
     print(f"Size:       {t.total_length:,} bytes")
     print(f"Pieces:     {len(t.pieces)} x {t.piece_length:,} bytes")
-    print("Trackers:   " + ("\n            ".join(t.trackers) or "none"))
+    print("Trackers:   " + ("\n            ".join(clean(u) for u in t.trackers) or "none"))
     print("Files (pick some with --files):")
     for n, (path, length) in enumerate(t.files):
-        print(f"  {n:>4}  {length:>15,}  {path}")
+        print(f"  {n:>4}  {length:>15,}  {clean(path)}")
 
 
 async def run_torrents(args, quit_event: asyncio.Event):
@@ -86,7 +91,7 @@ async def run_torrents(args, quit_event: asyncio.Event):
             if not s.dl.finished.is_set():
                 await s.dl.finished.wait()
                 if not view.tty:
-                    print(f"Done: {s.t.name}", flush=True)
+                    print(f"Done: {screen.clean(s.t.name)}", flush=True)
 
         tasks += [asyncio.create_task(announce_done(s)) for s in sessions]
         runs = [asyncio.create_task(s.run()) for s in sessions]
@@ -107,7 +112,7 @@ async def run_torrents(args, quit_event: asyncio.Event):
     if view and view.tty:
         for s in sessions:
             if s.dl.finished.is_set() and not args.cmd == "seed":
-                print(f"Done: {s.t.name}")
+                print(f"Done: {screen.clean(s.t.name)}")
     errors = [f"{s.t.name}: {s.error}" for s in sessions if s.error]
     if errors:
         raise RuntimeError("\n".join(errors))
@@ -126,7 +131,7 @@ async def run(args, quit_event: asyncio.Event):
         print_info(t)
     else:
         for ip, port in await asyncio.to_thread(tracker.find_peers, t.trackers, t.info_hash, peer_id,
-                                                t.total_length, use_dht=True, proxy=args.proxy):
+                                                t.total_length, use_dht=not t.private, proxy=args.proxy):
             print(f"[{ip}]:{port}" if ":" in ip else f"{ip}:{port}")
 
 
@@ -146,8 +151,9 @@ def main(argv=None):
     many.add_argument("--ratio", type=float, metavar="R", help="stop seeding after uploading R times the size")
     many.add_argument("--port", type=int, default=6881, help="port to accept peers on, TCP and UDP (default 6881)")
     many.add_argument("--upload-limit", type=int, default=0, metavar="KIB", help="KiB/s for all torrents, 0 = no limit")
-    many.add_argument("--encryption", choices=session.ENCRYPTION, default="prefer",
-                      help="prefer: encrypt when the peer can (default); require: encrypted only; off: plain only")
+    many.add_argument("--encryption", choices=session.ENCRYPTION, default="allow",
+                      help="allow: plain first, encrypted if the peer wants it (default); prefer: encrypted first; "
+                           "require: encrypted only; off: plain only")
     many.add_argument("--no-dht", action="store_true", help="don't use or run a DHT node")
     many.add_argument("--no-utp", action="store_true", help="TCP only")
     many.add_argument("--upnp", action="store_true", help="ask your router to forward --port to this computer")
@@ -170,7 +176,7 @@ def main(argv=None):
         print("\nStopped. Run the same command again to pick up where it left off.", file=sys.stderr)
         sys.exit(130)
     except (OSError, ValueError, KeyError, RuntimeError) as e:
-        sys.exit(f"btc: {e}")
+        sys.exit(f"btc: {screen.clean(e, newlines=True)}")
 
 
 if __name__ == "__main__":

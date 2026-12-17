@@ -282,7 +282,7 @@ def test_encryption_falls_back_to_plain(tmp_path):
         fake = FakeTracker([("127.0.0.1", port_of(server))])
         t.trackers = [fake.url]
         try:
-            dl = await asyncio.wait_for(download.download(t, tmp_path, show_progress=False), 20)
+            dl = await asyncio.wait_for(download.download(t, tmp_path, show_progress=False, encryption="prefer"), 20)
             with pytest.raises(RuntimeError, match="ran out of peers"):
                 await download.download(t, tmp_path / "strict", show_progress=False, rounds=1, encryption="require")
             return dl.connections
@@ -392,3 +392,71 @@ def test_screen_shows_each_torrent(tmp_path):
     assert "downloading" in row and "41.0%" in row and "0 peers" in row
     assert lines[-1].startswith("total:")
     assert screen.eta_text(125) == "2m05s" and screen.eta_text(0) == "--"
+
+
+def test_encryption_order():
+    assert session.encryption_order("allow") == (False, True)  # the default: plain first, it's much faster
+    assert session.encryption_order("allow", flags=0x01) == (True, False)  # PEX says this peer prefers encryption
+    assert session.encryption_order("prefer") == (True, False)
+    assert session.encryption_order("require") == (True,)
+    assert session.encryption_order("off") == (False,)
+
+
+def test_default_connects_in_plain_to_a_client_that_takes_both(tmp_path):
+    files = {"only.bin": os.urandom(40_000)}
+
+    async def go():
+        client, t, src = await seeding_client(tmp_path, files, utp=False)  # default: takes plain and encrypted
+        s = client.add(t, src, seed=True)
+        run = asyncio.create_task(s.run())
+        try:
+            dl = await asyncio.wait_for(download_from(t, client.port, tmp_path / "dst", utp=False), 20)
+            return dl.connections
+        finally:
+            run.cancel()
+            await client.close()
+
+    assert set(asyncio.run(go())) == {("tcp", False)}
+    assert (tmp_path / "dst/demo").read_bytes() == files["only.bin"]
+
+
+def test_peer_id_is_not_another_clients():
+    peer_id = download.make_peer_id()
+    assert len(peer_id) == 20 and peer_id.startswith(b"-BJ0300-")
+
+
+def test_private_torrent_offers_no_dht_or_peer_exchange(tmp_path):
+    files = {"only.bin": os.urandom(40_000)}
+    raw, _ = make_torrent(files, PIECE, private=True)
+    t = metainfo.parse(raw)
+    t.trackers = []
+    src = write_source(tmp_path, files)
+
+    async def go():
+        client = session.Client(port=0, dht=True, utp=False)  # a DHT node runs, but this torrent mustn't use it
+        await client.start()
+        s = client.add(t, src, seed=True)
+        run = asyncio.create_task(s.run())
+        try:
+            reader, writer, theirs = await raw_peer(client.port, t.info_hash, peer.EXTENSIONS_DHT)
+            seen, hello = [], None
+            while (msg := await asyncio.wait_for(peer.read_message(reader), 5)) is None or msg[0] != peer.BITFIELD:
+                if msg:
+                    seen.append(msg[0])
+                    if msg[0] == peer.EXTENDED and msg[1][0] == 0:
+                        hello = bencode.decode(msg[1][1:])
+            pex = bencode.encode({"added": peer.pack_addr(("10.1.2.3", 6881)), "added.f": b"\0"})
+            writer.write(peer.message(peer.EXTENDED, bytes([download.OUR_PEX]) + pex))
+            writer.write(peer.message(peer.PORT, struct.pack(">H", 6881)))
+            await writer.drain()
+            await asyncio.sleep(0.3)
+            writer.close()
+            return theirs, seen, hello, dict(s.dl.pool), list(s.dl.dht_nodes)
+        finally:
+            run.cancel()
+            await client.close()
+
+    theirs, seen, hello, pool, dht_nodes = asyncio.run(go())
+    assert not theirs[7] & 0x01 and peer.PORT not in seen  # no DHT port offered
+    assert hello is not None and b"ut_pex" not in hello[b"m"] and b"ut_metadata" not in hello[b"m"]
+    assert pool == {} and dht_nodes == []  # peer exchange and DHT nodes from peers are ignored

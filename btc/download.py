@@ -29,10 +29,11 @@ OUR_PEX = 1       # the id we ask peers to use for ut_pex messages to us
 OUR_METADATA = 2  # and for ut_metadata (BEP 9), so peers with only a magnet link can get the info dict from us
 METADATA_PIECE = 1 << 14
 STATE_DIR = ".btc"  # in the output folder: resume data, and bytes of files you didn't select
+PEER_ID_PREFIX = b"-BJ0300-"  # Azureus style: client code BJ (no known client uses it), version 0.3.0.0
 
 
 def make_peer_id() -> bytes:
-    return b"-BC0002-" + bytes(random.choice(b"0123456789abcdef") for _ in range(12))
+    return PEER_ID_PREFIX + bytes(random.choice(b"0123456789abcdef") for _ in range(12))
 
 
 async def open_peer(addr: tuple[str, int], proxy: str | None = None):
@@ -320,8 +321,9 @@ class Peer:
 
     def _hello(self):
         """Our BEP 10 extension handshake: ut_pex, and the port we accept peers on."""
-        hello = {"m": {"ut_pex": OUR_PEX}, "v": "btc 0.2", "reqq": 250}
-        if self.dl.t.info_raw:
+        private = self.dl.t.private  # BEP 27: private torrents get peers only from their own trackers
+        hello = {"m": {} if private else {"ut_pex": OUR_PEX}, "v": "btc 0.3", "reqq": 250}
+        if self.dl.t.info_raw and not private:
             hello["m"]["ut_metadata"] = OUR_METADATA
             hello["metadata_size"] = len(self.dl.t.info_raw)
         if self.dl.port:
@@ -357,7 +359,7 @@ class Peer:
             port = body.get(b"p")
             if not self.outgoing and isinstance(port, int) and 0 < port < 65536:
                 self.listen = (self.addr[0], port)
-        elif payload[0] == OUR_PEX:
+        elif payload[0] == OUR_PEX and not self.dl.t.private:
             found = {}
             for key, ipv6 in ((b"added", False), (b"added6", True)):
                 raw, flags = body.get(key, b""), body.get(key + b".f", b"")
@@ -365,7 +367,8 @@ class Peer:
                     for n, addr in enumerate(peer.unpack_addrs(raw, ipv6)[:PEX_MAX]):
                         found[addr] = flags[n] if isinstance(flags, bytes) and n < len(flags) else 0
             self.dl.add_peers(found)
-        elif payload[0] == OUR_METADATA and b"ut_metadata" in self.ext and body.get(b"msg_type") == 0:
+        elif (payload[0] == OUR_METADATA and not self.dl.t.private and b"ut_metadata" in self.ext
+              and body.get(b"msg_type") == 0):
             raw, piece = self.dl.t.info_raw, body.get(b"piece")
             their_id = bytes([self.ext[b"ut_metadata"]])
             if isinstance(piece, int) and 0 <= piece * METADATA_PIECE < len(raw):
@@ -410,7 +413,7 @@ class Peer:
                         self.send(peer.REQUEST, struct.pack(">III", piece, off, min(BLOCK, size - off)))
                         inflight.add(off)
                 now = time.monotonic()
-                if b"ut_pex" in self.ext and now - last_pex >= PEX_EVERY:
+                if b"ut_pex" in self.ext and not t.private and now - last_pex >= PEX_EVERY:
                     self._send_pex()
                     last_pex = now
                 if now - self.last_sent >= KEEPALIVE:
@@ -421,7 +424,7 @@ class Peer:
                 if reading is None:  # one read stays pending across timeouts, so a message is never cut in half
                     reading = asyncio.ensure_future(peer.read_message(self.reader))
                 wait = min(TIMEOUT, 5)
-                if b"ut_pex" in self.ext:  # wake up in time for the next peer exchange message
+                if b"ut_pex" in self.ext and not t.private:  # wake up in time for the next peer exchange message
                     wait = max(0.05, min(wait, last_pex + PEX_EVERY - time.monotonic()))
                 await asyncio.wait({reading}, timeout=wait)
                 if not reading.done():
@@ -482,7 +485,7 @@ class Peer:
                         piece = None
                         if bad >= MAX_BAD_PIECES:
                             return
-                elif msg_id == peer.PORT and len(payload) == 2:
+                elif msg_id == peer.PORT and len(payload) == 2 and dl.dht_port:
                     (port,) = struct.unpack(">H", payload)
                     if port and len(dl.dht_nodes) < 100:
                         dl.dht_nodes.append((self.addr[0], port))

@@ -31,7 +31,7 @@ python -m btc download debian.torrent --proxy socks5://127.0.0.1:9050
 | `--port N` | The TCP and UDP port peers reach you on (default 6881). |
 | `--upnp` | Ask your router to forward `--port` to this computer. Without a router that answers, btc carries on. |
 | `--upload-limit KIB` | Upload limit in KiB/s, shared by all torrents (default: no limit). |
-| `--encryption MODE` | `prefer` (default) tries encryption first and falls back to plain; `require` refuses plain peers; `off` never encrypts. |
+| `--encryption MODE` | `allow` (default) connects in plain first and tries encryption if the peer hangs up (or first, if peer exchange says the peer prefers it), and accepts both; `prefer` tries encryption first; `require` refuses plain peers; `off` never encrypts. |
 | `--no-dht`, `--no-utp` | Don't run a DHT node; use TCP only. |
 
 **The screen.** In a terminal, btc draws one line per torrent with its state, progress, speeds, peers and ratio, and
@@ -41,6 +41,10 @@ a terminal, btc prints `Done: name` as each download finishes instead.
 **Trackers.** btc asks every tracker the torrent lists, a few well-known public UDP trackers, the DHT, and any tracker
 you add with `-t URL` (repeatable) or in a `trackers.txt` file in the folder you run btc from (one URL per line, `#`
 for comments). It asks them all at once and merges the peers. Peers also tell btc about other peers (PEX).
+
+**Private torrents.** A torrent marked private (BEP 27), as private trackers make them, only uses its own trackers
+and any you add with `-t`. btc doesn't use the DHT, peer exchange, the public trackers or `trackers.txt` for it, and
+doesn't hand its metadata to peers.
 
 **Resume.** btc saves its progress in a `.btc` folder inside the output folder. Run the same command again and it
 trusts that saved state if no file changed since; otherwise it re-checks the pieces on disk. Either way it fetches
@@ -56,7 +60,7 @@ doesn't accept incoming peers, and seeding is refused, because peers have to rea
 | File | What it does |
 |------|--------------|
 | `bencode.py` | Encodes and decodes bencode. `raw_value` keeps the info dict's exact bytes for the info hash. |
-| `metainfo.py` | Reads a .torrent or a fetched info dict and rejects file names that would escape the output folder. |
+| `metainfo.py` | Reads a .torrent or a fetched info dict, rejects file names that would escape the output folder, and on Windows makes names Windows can't save (like `C:..`, `CON` or `a?b`) safe. |
 | `tracker.py` | HTTP (BEP 3, 23, 7) and UDP (BEP 15) announce over IPv4 and IPv6. Asks every source in parallel. |
 | `dht.py` | A full mainline DHT node (BEP 5, 32): a routing table of k-buckets, answers ping, find_node, get_peers and announce_peer, and announces the torrents btc shares. |
 | `peer.py` | Handshake and length-prefixed messages, read with `readexactly` so split or joined reads can't confuse it. |
@@ -68,7 +72,7 @@ doesn't accept incoming peers, and seeding is refused, because peers have to rea
 | `upnp.py` | Finds the router with SSDP and forwards the port over SOAP. |
 | `magnet.py` | Parses magnet links and fetches the info dict from peers (BEP 9 over BEP 10). |
 | `proxy.py` | A SOCKS5 client (RFC 1928, 1929) for peer connections and HTTP trackers. |
-| `screen.py` | The live terminal screen and key presses, on Linux, macOS and Windows. |
+| `screen.py` | The live terminal screen and key presses, on Linux, macOS and Windows. Control codes in names from torrents and trackers are shown as text like `\x1b`, never sent to the terminal. |
 | `cli.py` | The `btc` command. |
 
 **Download rules:**
@@ -80,7 +84,7 @@ doesn't accept incoming peers, and seeding is refused, because peers have to rea
   it, or after 150 seconds of silence otherwise.
 - **Re-announce:** btc asks the trackers and DHT for more peers every 60 seconds while downloading, and every 30
   minutes while seeding.
-- **Connecting:** TCP first, then uTP (uTP first for peers that say they prefer it), each encrypted first and plain if
+- **Connecting:** TCP first, then uTP (uTP first for peers that say they prefer it), each plain first and encrypted if
   that fails, unless `--encryption` says otherwise.
 
 **Upload rules:** 4 upload slots shared fairly. Every 10 seconds, while downloading, the peers that sent us the most
@@ -94,7 +98,7 @@ pip install pytest
 python -m pytest
 ```
 
-98 tests run offline in about 35 seconds. They use a fake HTTP tracker, a fake UDP tracker, fake DHT nodes, a fake
+115 tests run offline in about 35 seconds. They use a fake HTTP tracker, a fake UDP tracker, fake DHT nodes, a fake
 UPnP router, fake peers (normal, corrupt, silent, never-unchoking, and serving metadata), a fake SOCKS5 proxy and
 bare test peers that speak the wire protocol by hand. Several tests run two copies of btc against each other: over
 TCP and uTP, encrypted, with peer exchange, and with several torrents at once. The IPv6 test is skipped on machines
@@ -103,14 +107,18 @@ without IPv6. GitHub Actions runs them on Ubuntu and Windows with Python 3.12 an
 ## Limits
 
 - No web interface. The terminal screen is the only view.
-- RC4 is written in pure Python, so an encrypted connection tops out around 7 MB/s on one core. Use
-  `--encryption off` on a fast line if that's the bottleneck.
+- RC4 is written in pure Python, so an encrypted connection tops out at a few MB/s on one core. That's why the
+  default connects in plain first and only encrypts for peers that want it.
 - uTP is a straightforward version of BEP 29 and LEDBAT. It works, and it backs off when the line is busy, but it
   hasn't been tuned against other clients the way libtorrent's has.
 - Fetching a magnet link's metadata uses plain TCP only. The download after it uses everything above.
 - UPnP is off unless you pass `--upnp`. There's no NAT-PMP or PCP, and no IPv6 pinhole.
 - There's no download speed limit, only an upload limit.
 - A UDP tracker that doesn't answer is tried twice (15 s, then 30 s), not the 8 times BEP 15 allows.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
 
 ## Legal
 
